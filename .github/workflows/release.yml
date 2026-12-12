@@ -1,0 +1,31 @@
+name: Check and release WhisperType
+on:
+  push:
+    branches: [main, 'work/public-release-sync-*']
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash tests/launcher.test.sh
+  release:
+    needs: launcher
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the tested source tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag \
+            --title "WhisperType ${GITHUB_REF_NAME#v}" \
+            --notes "Linux source release. See the included README for installation. The launcher supports Codex and OpenRouter transcription."
