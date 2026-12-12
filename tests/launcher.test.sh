@@ -40,7 +40,10 @@ fi
 "$HOME/.local/bin/whispertype" stop >/dev/null
 "$HOME/.local/bin/whispertype" status --json | jq -e '.running == false' >/dev/null
 
-# The menu maps a choice to a command; 9 quits without starting anything.
-printf '9\n' | "$HOME/.local/bin/whispertype" menu 2>&1 | grep -Fq "OpenRouter"
+# Capture all output so an early grep exit cannot break the menu's pipe.
+menu="$(printf '8\n' | "$HOME/.local/bin/whispertype" menu 2>&1)"
+grep -Fq "OpenRouter" <<<"$menu"
+grep -Fq "8) Quit" <<<"$menu"
+if grep -Fq "Choose A or a number from the list." <<<"$menu"; then exit 1; fi
 
 echo "launcher contract passed"
