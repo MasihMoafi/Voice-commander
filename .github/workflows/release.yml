@@ -14,6 +14,19 @@ jobs:
         with:
           persist-credentials: false
       - run: bash tests/launcher.test.sh
+      - run: python3 -m unittest discover -s tests -p test_cli_models.py -v
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check provider selection and recording without a microphone or credentials
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libportaudio2 xvfb xauth
+          python -m pip install numpy sounddevice pynput pyperclip requests evdev
+          PYTHONPATH=tests xvfb-run -a python -m unittest -v \
+            test_desktop_input.BackendTests \
+            test_desktop_input.DesktopInputTests.test_online_engine_routes_hotkeys_and_native_paste \
+            test_codex_transcribe test_wayland_paste
   release:
     needs: launcher
     if: github.ref_type == 'tag' && github.event_name == 'push'

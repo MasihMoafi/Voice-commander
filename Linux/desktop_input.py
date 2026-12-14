@@ -451,5 +451,7 @@ def write_engine_state(backend, model):
     """Record the running engine for `whispertype status`; the launcher sets the directory."""
     state_dir = os.environ.get("WHISPERTYPE_STATE_DIR")
     if state_dir:
-        with open(os.path.join(state_dir, "engine.json"), "w") as f:
+        path = os.path.join(state_dir, "engine.json")
+        with open(path + ".tmp", "w") as f:
             json.dump({"backend": backend, "model": model}, f)
+        os.replace(path + ".tmp", path)

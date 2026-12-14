@@ -102,7 +102,7 @@ class WaylandPasteTests(unittest.TestCase):
                                            "parakeet-commander/portable_commander_parakeet.py"]):
             spec = importlib.util.spec_from_file_location(f"paste_engine_{number}", ROOT / filename)
             module = importlib.util.module_from_spec(spec)
-            with self.subTest(filename=filename), patch.dict(os.environ, WHISPERTYPE_BACKEND="local"):
+            with self.subTest(filename=filename), patch.dict(os.environ, WHISPERTYPE_BACKEND="codex"):
                 spec.loader.exec_module(module)
                 with patch.object(module, "send_wayland_paste", return_value=False), \
                         patch.object(module.subprocess, "run") as fallback, \

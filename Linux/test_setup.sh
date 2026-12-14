@@ -3,18 +3,10 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(dirname "$SCRIPT_DIR")"
-MODEL_PATH="$BASE_DIR/whisper.cpp/models/ggml-medium.en.bin"
-if [[ -x "$BASE_DIR/whisper.cpp/build-whispertype/bin/whisper-cli" ]]; then
-    WHISPER_BUILD_DIR="$BASE_DIR/whisper.cpp/build-whispertype"
-else
-    WHISPER_BUILD_DIR="$BASE_DIR/whisper.cpp/build"
-fi
-WHISPER_CLI="$WHISPER_BUILD_DIR/bin/whisper-cli"
-WHISPER_LIB_DIR="$WHISPER_BUILD_DIR/bin"
-EXPECTED_MODEL_SHA256="cc37e93478338ec7700281a7ac30a10128929eb8f427dda2e865faa8f6da4356"
 FAILURES=0
 
 pass() { printf '   ✓ %s\n' "$1"; }
+note() { printf '   - %s\n' "$1"; }
 fail() { printf '   ✗ %s\n' "$1"; FAILURES=$((FAILURES + 1)); }
 
 if [[ -n "${WHISPERTYPE_PYTHON:-}" ]]; then
@@ -27,7 +19,7 @@ else
     PYTHON="$(command -v python3 2>/dev/null || true)"
 fi
 
-echo "=== WhisperType setup check ==="
+echo "=== WhisperType online setup check ==="
 echo
 echo "1. Runtime Python:"
 if [[ -n "$PYTHON" && -x "$PYTHON" ]]; then
@@ -48,51 +40,45 @@ for module in sounddevice scipy numpy pyperclip pynput dotenv google.genai; do
 done
 
 echo
-echo "3. NVIDIA GPU:"
-if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
-    nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
-    pass "NVIDIA GPU detected"
+echo "3. Online transcription backends:"
+READY=0
+if [[ -n "$PYTHON" ]] && PYTHONPATH="$SCRIPT_DIR" "$PYTHON" - <<'PY' >/dev/null 2>&1
+import codex_transcribe
+codex_transcribe.headers()
+PY
+then
+    pass "Codex/ChatGPT sign-in available"
+    READY=$((READY + 1))
 else
-    fail "NVIDIA GPU / working nvidia-smi not detected"
+    note "Codex/ChatGPT sign-in unavailable"
+fi
+
+if [[ -n "$PYTHON" ]] && PYTHONPATH="$SCRIPT_DIR" "$PYTHON" - <<'PY' >/dev/null 2>&1
+import sys
+import cloud_transcribe
+sys.exit(0 if cloud_transcribe.openrouter_key() else 1)
+PY
+then
+    pass "OpenRouter key available"
+    READY=$((READY + 1))
+else
+    note "OpenRouter key unavailable"
+fi
+
+if (( READY == 0 )); then
+    fail "no online transcription backend is available"
 fi
 
 echo
-echo "4. CUDA build:"
-if [[ ! -x "$WHISPER_CLI" ]]; then
-    fail "whisper-cli not found at $WHISPER_CLI"
-else
-    pass "whisper-cli found"
-    LDD_OUTPUT="$(LD_LIBRARY_PATH="$WHISPER_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$WHISPER_CLI" 2>&1 || true)"
-    if grep -Eq 'libggml-cuda|libcudart|libcublas' <<<"$LDD_OUTPUT"; then
-        pass "CUDA-linked whisper.cpp build detected"
-    else
-        fail "whisper-cli is not linked to the expected CUDA libraries"
-    fi
-    if grep -q 'not found' <<<"$LDD_OUTPUT"; then
-        fail "whisper-cli has unresolved shared libraries"
-        grep 'not found' <<<"$LDD_OUTPUT" | sed 's/^/     /'
-    fi
-fi
-
-echo
-echo "5. Whisper model:"
-if [[ -f "$MODEL_PATH" ]]; then
-    ACTUAL_SHA256="$(sha256sum "$MODEL_PATH" | awk '{print $1}')"
-    if [[ "$ACTUAL_SHA256" == "$EXPECTED_MODEL_SHA256" ]]; then
-        pass "ggml-medium.en.bin checksum verified"
-    else
-        fail "ggml-medium.en.bin checksum mismatch"
-    fi
-else
-    fail "model not found at $MODEL_PATH"
-fi
+echo "4. Local transcription:"
+pass "local Whisper and Parakeet are disabled"
 
 echo
 echo "=== Result ==="
 if (( FAILURES == 0 )); then
-    echo "✓ Runtime ready: $BASE_DIR/run-whisper.sh"
+    echo "✓ Online transcription setup is ready"
     exit 0
 fi
 
-echo "✗ $FAILURES required check(s) failed. Run ./install.sh, then retry."
+echo "✗ $FAILURES required check(s) failed."
 exit 1

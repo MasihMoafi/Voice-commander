@@ -1,6 +1,6 @@
 # WhisperType - Linux Edition
 
-GPU-accelerated voice transcription with CUDA support.
+Online voice transcription with cursor paste.
 
 ## Run
 
@@ -12,12 +12,16 @@ whispertype
 You can also open **WhisperType** from the desktop Applications menu.
 
 ## Usage
-- **F8/F9** - Start/stop recording
-- Transcribed text auto-pastes at cursor
-- Works with GPU acceleration automatically
 
-## Check Setup
+- **F8/F9** — start/stop recording
+- Speech is transcribed through Codex/ChatGPT or OpenRouter
+- Transcribed text auto-pastes at the cursor
+- Local Whisper and Parakeet transcription are disabled
+
+## Check setup
 
 ```bash
 ./Linux/test_setup.sh
-``` 
+```
+
+The check verifies Python dependencies and that at least one online transcription backend is configured.

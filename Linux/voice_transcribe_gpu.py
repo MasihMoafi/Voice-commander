@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
-"""Voice transcription: local GPU whisper.cpp, or OpenRouter cloud Whisper."""
+"""Voice transcription through approved online providers."""
 
 import os
 import subprocess
+import sys
 import threading
-import sounddevice as sd
+import time
+from functools import partial
+from typing import Callable, NamedTuple
+
 import pyperclip
+import sounddevice as sd
 from pynput import keyboard
+
+import cloud_transcribe
+import codex_transcribe
+from engine_selection import accept_selections
 from desktop_input import (
     StreamingWavWriter,
     listen_for_hotkeys,
@@ -16,50 +25,14 @@ from desktop_input import (
     send_wayland_paste,
     write_engine_state,
 )
+
 BACKEND = os.environ.get("WHISPERTYPE_BACKEND", "openrouter").strip().lower()
-if BACKEND == "codex":
-    import codex_transcribe as cloud
-else:
-    import cloud_transcribe as cloud
-import sys
-import time
-
-# --- CONFIGURATION ---
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-BASE_DIR = os.path.dirname(SCRIPT_DIR)
-
-WHISPER_CPP_DIR = os.path.join(BASE_DIR, "whisper.cpp")
-WHISPER_BUILD_DIR = next(
-    (
-        path
-        for path in (
-            os.path.join(WHISPER_CPP_DIR, "build-whispertype"),
-            os.path.join(WHISPER_CPP_DIR, "build"),
-        )
-        if os.path.isfile(os.path.join(path, "bin", "whisper-cli"))
-    ),
-    os.path.join(WHISPER_CPP_DIR, "build-whispertype"),
-)
-WHISPER_EXECUTABLE = os.path.join(WHISPER_BUILD_DIR, "bin", "whisper-cli")
-WHISPER_MODEL_PATH = os.path.join(WHISPER_CPP_DIR, "models", "ggml-medium.en.bin")
-
-# Library paths for CUDA
-for lib_dir in ["bin", "src", "ggml/src", "ggml/src/ggml-cuda"]:
-    path = os.path.join(WHISPER_BUILD_DIR, lib_dir)
-    if os.path.exists(path):
-        os.environ['LD_LIBRARY_PATH'] = path + ":" + os.environ.get('LD_LIBRARY_PATH', '')
-
-LANGUAGE = cloud.LANGUAGE
+if BACKEND not in {"openrouter", "codex"}:
+    raise RuntimeError("Local transcription is disabled; use Codex/ChatGPT or OpenRouter online transcription.")
+cloud = codex_transcribe if BACKEND == "codex" else cloud_transcribe
 
 HOTKEYS = [keyboard.Key.f8, keyboard.Key.f9, keyboard.Key.ctrl_r]
 SAMPLERATE = 16000
-
-
-def verify_gpu():
-    try:
-        return subprocess.run(['nvidia-smi'], capture_output=True).returncode == 0
-    except FileNotFoundError:
-        return False
 
 
 def send_paste(controller: keyboard.Controller = None):
@@ -140,35 +113,47 @@ def send_paste(controller: keyboard.Controller = None):
             controller.release('v')
 
 
-
-def transcribe_local(wav_path):
-    env = os.environ.copy()
-    env['CUDA_VISIBLE_DEVICES'] = '0'
-    result = subprocess.run(
-        [WHISPER_EXECUTABLE, "-m", WHISPER_MODEL_PATH, "-f", wav_path, "-nt", "-l", LANGUAGE],
-        capture_output=True, text=True, env=env
-    )
-    text = result.stdout.strip()
-    if not text and result.stderr:
-        print(f"Error: {result.stderr}")
-    return text
+class Provider(NamedTuple):
+    backend: str
+    model: str
+    warm: Callable[[], None]
+    transcribe: Callable[[str], str]
 
 
-def transcribe_cloud(wav_path):
-    try:
-        return cloud.transcribe(wav_path)
-    except Exception as error:
-        print(f"Error: {BACKEND} transcription failed: {error}")
-        return ""
+def provider(backend, model):
+    if backend == "codex":
+        return Provider(backend, codex_transcribe.MODEL, codex_transcribe.warm, codex_transcribe.transcribe)
+    if backend == "openrouter":
+        return Provider(backend, model, cloud_transcribe.warm, partial(cloud_transcribe.transcribe, model=model))
+    raise ValueError("Choose Codex or OpenRouter.")
 
 
 class Recorder:
     def __init__(self):
+        self.selected = provider(BACKEND, cloud.MODEL)
         self.recording = False
         self.lock = threading.Lock()
         self.writer = None
         self.wav_path = None
         self.record_thread = None
+
+    def select(self, backend, model):
+        selected = provider(backend, model)
+        if backend == "codex":
+            codex_transcribe.headers()
+        elif not model:
+            raise RuntimeError("Select an OpenRouter model in vc.")
+        elif not cloud_transcribe.openrouter_key():
+            raise RuntimeError("OpenRouter is unavailable. Configure a key or choose Codex.")
+
+        with self.lock:
+            write_engine_state(selected.backend, selected.model)
+            self.selected = selected
+            message = f"{selected.backend} ({selected.model}) - Ready for the next recording"
+            if self.recording:
+                message += f"\nCurrent recording still uses {self.active.backend} ({self.active.model})."
+            print(message)
+            return message
 
     def start(self):
         with self.lock:
@@ -180,12 +165,12 @@ class Recorder:
             except OSError as error:
                 print(f"Could not create the recording file: {error}")
                 return
-            print(">>> Recording... Press F8/F9/Right Ctrl to stop.")
+            self.active = self.selected
+            print(f">>> Recording with {self.active.backend}... Press F8/F9/Right Ctrl to stop.")
             self.recording = True
             self.writer = writer
             self.wav_path = wav_path
-            if BACKEND in {"openrouter", "codex"}:
-                threading.Thread(target=cloud.warm, daemon=True).start()
+            threading.Thread(target=self.active.warm, daemon=True).start()
             record_thread = threading.Thread(target=self._record, args=(writer,), daemon=True)
             self.record_thread = record_thread
             record_thread.start()
@@ -199,6 +184,7 @@ class Recorder:
             writer = self.writer
             wav_path = self.wav_path
             record_thread = self.record_thread
+            active = self.active
 
         def run_transcription():
             record_thread.join()
@@ -219,7 +205,7 @@ class Recorder:
                     except OSError:
                         pass
                 return
-            self._transcribe(wav_path)
+            self._transcribe(wav_path, active)
 
         threading.Thread(target=run_transcription, daemon=True).start()
 
@@ -237,17 +223,18 @@ class Recorder:
             print(f"Recording input failed: {error}")
             print("Press the hotkey again to transcribe the audio already saved.")
 
-    def _transcribe(self, wav_path):
+    def _transcribe(self, wav_path, active=None):
+        active = active or self.selected
         started = time.time()
         try:
-            text = transcribe_cloud(wav_path) if BACKEND in {"openrouter", "codex"} else transcribe_local(wav_path)
+            text = active.transcribe(wav_path)
         except Exception as error:
-            print(f"Error: {BACKEND} transcription failed: {error}")
+            print(f"Error: {active.backend} transcription failed: {error}")
             text = ""
         if not text:
             print(f"Transcription failed; audio kept locally at: {wav_path}")
             return
-        print(f"[{BACKEND} {time.time() - started:.2f}s]")
+        print(f"[{active.backend} {time.time() - started:.2f}s]")
         print(f"Transcribed: {text}")
         pyperclip.copy(text)
 
@@ -290,32 +277,16 @@ def on_press(key):
 
 
 def main():
-    if BACKEND == "codex":
-        try:
-            cloud.headers()
-        except RuntimeError as error:
-            print(f"ERROR: {error}")
-            sys.exit(1)
-    elif BACKEND == "openrouter":
-        if not cloud.MODEL:
-            print("ERROR: Select a model with whispertype models, or set WHISPERTYPE_CLOUD_MODEL for OpenRouter.")
-            sys.exit(1)
-        if not cloud.openrouter_key():
-            print("ERROR: OpenRouter is unavailable: configure rag's embed_api_key or OPENROUTER_API_KEY_COMPANY. Use 'whispertype local' for the GPU engine.")
-            sys.exit(1)
-    elif not verify_gpu():
-        print("ERROR: GPU not available. Ensure NVIDIA drivers and CUDA are installed.")
+    try:
+        with accept_selections(recorder.select, BACKEND, cloud.MODEL):
+            print("  F8/F9/Right Ctrl: Start/Stop recording")
+            print("  Transcribed text auto-pastes at cursor")
+            print(f"  Recordings stay private in: {recordings_directory()}")
+            print("  Ctrl+C to exit")
+            listen_for_hotkeys(on_press)
+    except RuntimeError as error:
+        print(f"ERROR: {error}")
         sys.exit(1)
-
-    model = cloud.MODEL if BACKEND in {"openrouter", "codex"} else "whisper medium.en"
-    write_engine_state(BACKEND, model)
-    print(f"Voice Transcribe ({model}) - Ready")
-    print("  F8/F9/Right Ctrl: Start/Stop recording")
-    print("  Transcribed text auto-pastes at cursor")
-    print(f"  Recordings stay private in: {recordings_directory()}")
-    print("  Ctrl+C to exit")
-
-    listen_for_hotkeys(on_press)
 
 
 if __name__ == "__main__":

@@ -170,8 +170,22 @@ class DesktopInputTests(unittest.TestCase):
         listener.assert_called_once_with(on_press=callback)
         listener.return_value.__enter__.return_value.join.assert_called_once()
 
-    def test_all_linux_engines_route_hotkeys_and_native_paste(self):
-        paths = ["Linux/voice_transcribe_gpu.py", "Linux/portable_commander_gpu.py",
+    def test_online_engine_routes_hotkeys_and_native_paste(self):
+        module = load_whisper()
+        with patch.object(module.cloud, "MODEL", "nvidia/parakeet-tdt-0.6b-v3"), \
+                patch.object(module.cloud, "openrouter_key", return_value=True), \
+                patch.object(module, "listen_for_hotkeys") as listener:
+            module.main()
+        listener.assert_called_once_with(module.on_press)
+        with patch.object(module, "send_wayland_paste", return_value=True) as paste, \
+                patch.dict(os.environ, VC_PASTE_MODE="ctrl_shift_v", XDG_SESSION_TYPE="wayland"), \
+                patch.object(module.subprocess, "run") as fallback:
+            module.send_paste()
+        paste.assert_called_once_with(True)
+        fallback.assert_not_called()
+
+    def test_legacy_engines_route_hotkeys_and_native_paste(self):
+        paths = ["Linux/portable_commander_gpu.py",
                  "parakeet-commander/portable_commander_parakeet.py"]
         for index, path in enumerate(paths):
             with self.subTest(path=path):
@@ -209,8 +223,9 @@ class BackendTests(unittest.TestCase):
     def test_default_backend_is_openrouter(self):
         self.assertEqual(load_whisper().BACKEND, "openrouter")
 
-    def test_backend_is_selectable(self):
-        self.assertEqual(load_whisper(WHISPERTYPE_BACKEND="local").BACKEND, "local")
+    def test_local_backend_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "Local transcription is disabled"):
+            load_whisper(WHISPERTYPE_BACKEND="local")
 
     def test_cloud_uses_company_key_only(self):
         cloud = load_module("Linux/cloud_transcribe.py", WHISPERTYPE_CLOUD_MODEL="nvidia/parakeet-tdt-0.6b-v3")
@@ -285,12 +300,10 @@ class BackendTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as state, \
                 patch.dict(os.environ, WHISPERTYPE_STATE_DIR=state), \
                 patch.object(module.cloud, "headers", return_value={}), \
-                patch.object(module, "verify_gpu") as gpu, \
                 patch.object(module, "listen_for_hotkeys") as listener:
             module.main()
             self.assertEqual(json.loads(Path(state, "engine.json").read_text()),
                              {"backend": "codex", "model": "gpt-transcribe"})
-        gpu.assert_not_called()
         listener.assert_called_once_with(module.on_press)
 
     def test_codex_without_sign_in_refuses_to_start(self):
@@ -311,13 +324,11 @@ class BackendTests(unittest.TestCase):
                 with self.subTest(failed=failed), \
                         patch.object(module.os, "remove") as remove, \
                         patch.object(module.cloud, "transcribe", **({"side_effect": RuntimeError("unavailable")} if failed else {"return_value": "English dictation."})) as transcribe, \
-                        patch.object(module, "transcribe_local") as local, \
                         patch.object(module.pyperclip, "copy") as copy, \
                         patch.object(module.keyboard, "Controller"), patch.object(module, "send_paste") as paste:
                     recorder = module.Recorder()
                     recorder._transcribe(clip)
                     transcribe.assert_called_once_with(clip)
-                    local.assert_not_called()
                     remove.assert_not_called()
                     if failed:
                         copy.assert_not_called()
@@ -325,6 +336,50 @@ class BackendTests(unittest.TestCase):
                     else:
                         copy.assert_called_once_with("English dictation.")
                         paste.assert_called_once()
+
+    def test_switch_during_recording_applies_only_to_next_clip(self):
+        module = load_whisper(WHISPERTYPE_BACKEND="codex")
+        first, second = threading.Event(), threading.Event()
+
+        def capture(writer):
+            writer.write(np.zeros((1600, 1), dtype=np.int16))
+
+        with tempfile.TemporaryDirectory() as state, \
+                patch.dict(os.environ, WHISPERTYPE_RECORDINGS_DIR=state, WHISPERTYPE_STATE_DIR=state), \
+                patch.object(module.Recorder, "_record", staticmethod(capture)), \
+                patch.object(module.codex_transcribe, "warm"), \
+                patch.object(module.cloud_transcribe, "warm"), \
+                patch.object(module.cloud_transcribe, "openrouter_key", return_value="fixture"), \
+                patch.object(module.codex_transcribe, "transcribe", side_effect=lambda path: first.set()) as codex, \
+                patch.object(module.cloud_transcribe, "transcribe", side_effect=lambda path, model: second.set()) as router:
+            recorder = module.Recorder()
+            recorder.start()
+            recorder.select("openrouter", "next-model")
+            recorder.stop()
+            self.assertTrue(first.wait(2))
+            router.assert_not_called()
+            recorder.start()
+            recorder.stop()
+            self.assertTrue(second.wait(2))
+            codex.assert_called_once()
+            router.assert_called_once()
+            self.assertEqual(router.call_args.kwargs["model"], "next-model")
+            self.assertNotEqual(codex.call_args.args[0], router.call_args.args[0])
+
+    def test_failed_switch_leaves_the_confirmed_provider_active(self):
+        module = load_whisper(WHISPERTYPE_BACKEND="codex")
+        with tempfile.TemporaryDirectory() as state, \
+                patch.dict(os.environ, WHISPERTYPE_STATE_DIR=state), \
+                patch.object(module.codex_transcribe, "headers", return_value={}), \
+                patch.object(module.cloud_transcribe, "openrouter_key", return_value=""), \
+                patch.object(module.codex_transcribe, "transcribe", return_value="") as codex:
+            recorder = module.Recorder()
+            recorder.select("codex", "")
+            with self.assertRaises(RuntimeError):
+                recorder.select("openrouter", "unavailable")
+            recorder._transcribe("clip.wav")
+            codex.assert_called_once_with("clip.wav")
+            self.assertEqual(json.loads(Path(state, "engine.json").read_text())["backend"], "codex")
 
     def test_recorder_streams_audio_to_persistent_wav_before_transcription(self):
         module = load_whisper(WHISPERTYPE_BACKEND="codex")

@@ -9,35 +9,34 @@ export WHISPERTYPE_STATE_DIR="$STATE_DIR"
 usage() {
     cat <<'EOF'
 Usage: whispertype [command]
-Shortcuts: vc opens controls; vc 1 starts OpenRouter; vc 2 starts Codex; vc 3 starts OpenRouter Whisper Turbo; vc 4/5 select local GPU Whisper/Parakeet.
+Shortcuts: vc opens controls; vc 1 starts OpenRouter; vc 2 starts Codex; vc 3 starts OpenRouter Whisper Turbo.
 
 Commands:
   menu               Choose what to run (default in a terminal)
   models             Open the numbered model picker
-  model NAME         Start auto/codex, whisper/parakeet (OpenRouter), or medium (local)
+  model NAME         Start auto/codex or whisper/parakeet through online transcription
   /model [NAME]      Same picker or short selection, with slash syntax
-  start              Pick the fastest available backend, or use an explicit selection
-  auto               Pick the fastest available backend now
+  start              Pick the fastest available online backend, or use an explicit selection
+  auto               Pick the fastest available online backend now
   cloud              Dictate with OpenRouter (company key or rag's approved key)
   codex              Dictate with saved Codex/ChatGPT sign-in
-  local              Dictate with local GPU Whisper
-  parakeet           Dictate with the local Parakeet GPU engine
   status [--json]    Show whether dictation is running, and with which model
   stop               Stop the running dictation engine
   recordings         List the private local recordings, newest first
   transcribe FILE|-  Transcribe a file with OpenRouter, or WHISPERTYPE_BACKEND=codex
-  check              Verify the local GPU setup
+  check              Verify the online transcription setup
   setup-paste        Enable local keyboard paste for your user (administrator prompt)
   install-launcher   Install the vc command and Applications-menu launcher
   help               Show this help
 
-Add --background to start, auto, cloud, codex, local or parakeet to run detached;
-output goes to the log shown by status.
+Local Whisper, whisper.cpp, Parakeet, and other local transcription models are disabled.
+
+Choosing a provider changes the next recording in the running session.
+Add --background to start a new session detached. See status for its log.
 
 Environment:
-  WHISPERTYPE_BACKEND      Explicit backend for start: codex, local or openrouter
-  WHISPERTYPE_AUTO_BACKENDS  Comma-separated auto order (default: codex,openrouter-parakeet,local-whisper,local-parakeet)
-  WHISPERTYPE_GPU_FALLBACK   Override GPU memory fallback prompt: whisper, cloud, cpu or none
+  WHISPERTYPE_BACKEND      Explicit backend for start: codex or openrouter
+  WHISPERTYPE_AUTO_BACKENDS  Comma-separated auto order (default: codex,openrouter-parakeet)
   WHISPERTYPE_CLOUD_MODEL  Explicit OpenRouter model (no automatic Large selection)
                           vc2 selects nvidia/parakeet-tdt-0.6b-v3
   WHISPERTYPE_RECORDINGS_DIR  Recording directory (default: ~/.local/state/whispertype/recordings)
@@ -46,22 +45,16 @@ EOF
 }
 
 python_bin() {
-    if [[ -x "$ROOT/.venv/bin/python" ]]; then echo "$ROOT/.venv/bin/python"; else command -v python3; fi
+    if [[ -x "$ROOT/.venv/bin/python" ]]; then
+        echo "$ROOT/.venv/bin/python"
+    else
+        command -v python3.12 || command -v python3
+    fi
 }
 
 backend_ready() {
     [[ -z "${WHISPERTYPE_ENGINE:-}" ]] || return 0  # test seam: selection is exercised without real credentials
     case "$1" in
-        local-parakeet)
-            timeout 2s nvidia-smi >/dev/null 2>&1 &&
-                { [[ -x "$ROOT/parakeet.cpp/build/bin/parakeet-cli" ]] || [[ -x "$ROOT/parakeet.cpp/build/examples/cli/parakeet-cli" ]]; } &&
-                [[ -f "$ROOT/parakeet.cpp/models/tdt-0.6b-v2-f16.gguf" ]]
-            ;;
-        local-whisper)
-            timeout 2s nvidia-smi >/dev/null 2>&1 &&
-                { [[ -x "$ROOT/whisper.cpp/build-whispertype/bin/whisper-cli" ]] || [[ -x "$ROOT/whisper.cpp/build/bin/whisper-cli" ]]; } &&
-                [[ -f "$ROOT/whisper.cpp/models/ggml-medium.en.bin" ]]
-            ;;
         codex)
             PYTHONPATH="$ROOT/Linux" "$(python_bin)" - <<'PY' >/dev/null 2>&1
 import codex_transcribe
@@ -81,18 +74,17 @@ PY
 
 select_auto() {
     local order backend
-    order="${WHISPERTYPE_AUTO_BACKENDS:-codex,openrouter-parakeet,local-whisper,local-parakeet}"
+    order="${WHISPERTYPE_AUTO_BACKENDS:-codex,openrouter-parakeet}"
     for backend in ${order//,/ }; do
+        case "$backend" in local-*) continue ;; esac
         backend_ready "$backend" || continue
         export WHISPERTYPE_AUTO=1
         case "$backend" in
-            local-parakeet) "$SCRIPT_PATH" parakeet "$@"; return ;;
             codex) "$SCRIPT_PATH" codex "$@"; return ;;
             openrouter-parakeet) WHISPERTYPE_CLOUD_MODEL=nvidia/parakeet-tdt-0.6b-v3 "$SCRIPT_PATH" cloud "$@"; return ;;
-            local-whisper) "$SCRIPT_PATH" local "$@"; return ;;
         esac
     done
-    echo 'ERROR: no transcription backend is ready. Install the GPU models, sign in with codex, or configure OpenRouter.' >&2
+    echo 'ERROR: no online transcription backend is ready. Sign in with Codex/ChatGPT or configure OpenRouter.' >&2
     return 1
 }
 
@@ -104,11 +96,43 @@ running_pid() {
 
 # Holds a lock for the engine's lifetime, so two engines never paste the same speech twice.
 run_engine() {
+    if [[ "${WHISPERTYPE_BACKEND:-}" == "local" ]]; then
+        echo 'ERROR: local transcription is disabled; use Codex/ChatGPT or OpenRouter online transcription.' >&2
+        return 2
+    fi
+    local arg
+    for arg in "$@"; do
+        if [[ "$arg" == "parakeet" ]]; then
+            echo 'ERROR: local Parakeet transcription is disabled; use online transcription.' >&2
+            return 2
+        fi
+    done
+    export WHISPERTYPE_BACKEND="${WHISPERTYPE_BACKEND:-openrouter}"
+    mkdir -p "$STATE_DIR"
+    exec 9>"$STATE_DIR/lock"
+    if ! flock -n 9; then
+        exec "$(python_bin)" "$ROOT/Linux/engine_selection.py"
+    fi
+
+    local detached=0
     if [[ "${1:-}" == "--background" ]]; then
         shift
-        mkdir -p "$STATE_DIR"
-        : >"$STATE_DIR/log"
-        setsid -f "$SCRIPT_PATH" "$ENGINE_COMMAND" "$@" >>"$STATE_DIR/log" 2>&1 </dev/null
+        detached=1
+    fi
+    local -a engine
+    if [[ -n "${WHISPERTYPE_ENGINE:-}" ]]; then
+        read -r -a engine <<<"$WHISPERTYPE_ENGINE"
+    else
+        engine=("$(python_bin)" -u "$ROOT/Linux/voice_transcribe_gpu.py" "$@")
+    fi
+
+    printf '{}\n' >"$STATE_DIR/engine.json"
+    if (( detached )); then
+        # The detached process inherits the lock and publishes its own process ID.
+        : >"$STATE_DIR/pid"
+        setsid -f bash -c 'echo "$$" >"$WHISPERTYPE_STATE_DIR/pid"; exec "$@"' \
+            whispertype "${engine[@]}" >"$STATE_DIR/log" 2>&1 </dev/null
+        exec 9>&-
         local seen_pid=""
         for attempt in {1..150}; do
             if running_pid >/dev/null; then
@@ -133,16 +157,8 @@ run_engine() {
         tail -20 "$STATE_DIR/log" >&2
         return 1
     fi
-    mkdir -p "$STATE_DIR"
-    exec 9>"$STATE_DIR/lock"
-    if ! flock -n 9; then
-        printf 'WhisperType is already running (pid %s). Stop it with: whispertype stop\n' "$(cat "$STATE_DIR/pid")" >&2
-        exit 3
-    fi
     echo "$$" >"$STATE_DIR/pid"
-    printf '{}\n' >"$STATE_DIR/engine.json"
-    if [[ -n "${WHISPERTYPE_ENGINE:-}" ]]; then exec ${WHISPERTYPE_ENGINE}; fi  # test seam
-    exec "$ROOT/run-whisper.sh" "$@"
+    exec "${engine[@]}"
 }
 
 status() {
@@ -213,16 +229,10 @@ PY
 }
 
 menu() {
-    local gpu_status="GPU not detected" gpu_names=""
-    if gpu_names="$(timeout 2s nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null)" && [[ -n "${gpu_names//[[:space:]]/}" ]]; then
-        gpu_status="GPU detected"
-    fi
     local choices=(
         "Parakeet · OpenRouter"
         "Codex · default · saved ChatGPT sign-in"
         "Whisper Large v3 Turbo · OpenRouter"
-        "Whisper Medium.en · local GPU · $gpu_status"
-        "Parakeet · local GPU · $gpu_status"
         "Status"
         "Stop dictation"
         "Quit"
@@ -230,22 +240,20 @@ menu() {
     local index reply
     while true; do
         printf 'WhisperType · %s\n' "$(status)" >&2
-        printf 'A) Auto · fastest available backend\n' >&2
+        printf 'A) Auto · fastest available online backend\n' >&2
         for index in "${!choices[@]}"; do
             printf '%d) %s\n' "$((index + 1))" "${choices[$index]}" >&2
         done
         printf 'Choose A or 1-%d: ' "${#choices[@]}" >&2
         IFS= read -r reply || return 0
         case "$reply" in
-            a|A) select_model auto || printf 'Engine exited; menu reopened.\n' >&2 ;;
-            1) select_model parakeet || printf 'Engine exited; menu reopened.\n' >&2 ;;
-            2) select_model codex || printf 'Engine exited; menu reopened.\n' >&2 ;;
-            3) select_model whisper || printf 'Engine exited; menu reopened.\n' >&2 ;;
-            4) select_model medium || printf 'Engine exited; menu reopened.\n' >&2 ;;
-            5) "$SCRIPT_PATH" parakeet || printf 'Engine exited; menu reopened.\n' >&2 ;;
-            6) status ;;
-            7) stop ;;
-            8) return ;;
+            a|A) select_model auto || printf 'Menu reopened.\n' >&2 ;;
+            1) select_model parakeet || printf 'Menu reopened.\n' >&2 ;;
+            2) select_model codex || printf 'Menu reopened.\n' >&2 ;;
+            3) select_model whisper || printf 'Menu reopened.\n' >&2 ;;
+            4) status ;;
+            5) stop ;;
+            6) return ;;
             *) echo "Choose A or a number from the list." >&2 ;;
         esac
         printf '\n' >&2
@@ -259,9 +267,9 @@ select_model() {
         auto) select_auto "$@" ;;
         codex) "$SCRIPT_PATH" codex "$@" ;;
         whisper|turbo) WHISPERTYPE_CLOUD_MODEL=openai/whisper-large-v3-turbo "$SCRIPT_PATH" cloud "$@" ;;
-        medium|medium.en) "$SCRIPT_PATH" local "$@" ;;
+        medium|medium.en) echo 'Local Whisper transcription is disabled; choose codex, whisper, or parakeet online.' >&2; return 2 ;;
         parakeet) WHISPERTYPE_CLOUD_MODEL=nvidia/parakeet-tdt-0.6b-v3 "$SCRIPT_PATH" cloud "$@" ;;
-        *) echo 'Choose a model: auto, codex, whisper, medium, parakeet. Run whispertype models for the picker.' >&2; return 2 ;;
+        *) echo 'Choose a model: auto, codex, whisper, or parakeet. Run whispertype models for the picker.' >&2; return 2 ;;
     esac
 }
 
@@ -273,12 +281,13 @@ DEFAULT_COMMAND=start
 
 COMMAND="${1:-$DEFAULT_COMMAND}"
 (( $# == 0 )) || shift
-ENGINE_COMMAND="$COMMAND"
 case "$COMMAND" in
     1) select_model parakeet "$@" ;;
     3) select_model whisper "$@" ;;
-    4) select_model medium "$@" ;;
-    5) exec "$SCRIPT_PATH" parakeet "$@" ;;
+    4|5)
+        echo 'ERROR: local transcription is disabled; use 1, 2, or 3 for online transcription.' >&2
+        exit 2
+        ;;
     auto)
         select_auto "$@"
         ;;
@@ -297,13 +306,9 @@ case "$COMMAND" in
         export WHISPERTYPE_BACKEND=codex
         run_engine "$@"
         ;;
-    local)
-        export WHISPERTYPE_BACKEND=local
-        run_engine "$@"
-        ;;
-    parakeet)
-        export WHISPERTYPE_BACKEND=local
-        if [[ "${1:-}" == "--background" ]]; then run_engine "$@"; else run_engine parakeet "$@"; fi
+    local|parakeet)
+        echo 'ERROR: local transcription is disabled; use Codex/ChatGPT or OpenRouter online transcription.' >&2
+        exit 2
         ;;
     status)
         status "$@"
